@@ -12,9 +12,9 @@ evdev = "0.13.2"
 # Only for O_NOFOLLOW when the capture lock is opened; already in the tree via evdev.
 libc = "0.2.189"
 regex = "1.13.1"
-rusqlite = { version = "0.40.1", features = ["bundled"] }
+rusqlite = { version = "0.41.0", features = ["bundled"] }
 serde = { version = "1.0.229", features = ["derive"] }
-serde_json = "1.0.151"
+serde_json = "1.0.157"
 
 [dev-dependencies]
 tempfile = "3.27.0"

@@ -11,7 +11,7 @@ It is a small Rust CLI and daemon that records active-window changes on Hyprland
 - No screenshots.
 - No clipboard capture.
 - No page-content capture.
-- No keystroke capture: an input device is read only for the timestamp of an event, to detect idle and AFK, never for a key, button, or pointer value. These are permanently out of scope, not pending.
+- No keystroke capture: an input device is read only for the timestamp of an event, to detect idle and AFK, never for a key, button, or pointer value. These are permanently out of scope, not pending. On a gamepad, the position of each axis (stick, trigger, directional pad) is compared in memory with where it last was, so that a stick trembling at rest does not count as somebody being there. It is never stored or logged.
 - Free text such as a window title, a track title or an artist goes through one redaction scan: an address inside it is replaced whole, and a `keyword=value` secret loses its value.
 - A field that is itself an address, such as a played track's URL, goes through a different scan: the address is kept, and only its sensitive query or fragment parameters (`token`, `key`, `secret`, `password`, `code`) are stripped. Running the free-text scan over an address would replace the whole value and refuse to say what was played.
 - Browser window titles are stored like other titles: the page name is kept, redacted by the same free-text scan as every other title.
@@ -33,7 +33,7 @@ daytrace start
 
 `daytrace start` runs the local capture loop. It polls Hyprland for the active window, watches `/dev/input/event*` for input activity timestamps, polls the user D-Bus for whichever MPRIS player is playing, and stores segments in a local SQLite database.
 
-AFK tracking requires read access to at least one `/dev/input/event*` device. If no readable input devices are available, `daytrace start` exits instead of recording misleading activity.
+AFK tracking requires read access to at least one `/dev/input/event*` device. A device that declares itself a motion sensor, such as the one inside a controller, is not watched: it reports movement for as long as it is plugged in, whether or not anyone is holding it. If no readable input devices are available, `daytrace start` exits instead of recording misleading activity.
 
 The set of watched devices is not fixed at start: every 30 seconds the daemon re-enumerates `/dev/input` for anything that was not present, or not readable, the last time it looked, and starts watching it. A watcher that hits a read error retires rather than looping on a dead device, but its device is not abandoned: the same rescan reopens it once it is readable again, which is what a Bluetooth keyboard's transport dropping and reconnecting, or a USB dock being unplugged and replugged, needs. While no watcher is alive nothing is treated as idle on trust: a desktop poll during that stretch records whatever the compositor still reports instead of manufacturing AFK, and the condition is logged as a rate-limited warning rather than one line per poll, the same way a media source failure already is. Only once no input can be observed for 60 consecutive polls, the same sustained-failure threshold and mechanism the compositor query below already uses, does the daemon give up and exit non-zero rather than keep recording a day that never happened.
 
