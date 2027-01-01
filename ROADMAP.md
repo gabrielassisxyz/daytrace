@@ -32,7 +32,7 @@ The desktop and media layers are complete. Everything below this line is either 
 ### Privacy
 
 - Storage is local and nothing leaves the machine.
-- No screenshot, no clipboard content, no page content, and no keystroke: an input device is read for the timestamp of an event, never for a key, button or pointer value.
+- No screenshot, no clipboard content, no page content, and no keystroke: an input device is read for the timestamp of an event, never for a key, button or pointer value. The one value looked at is where a gamepad axis stands, compared in memory to tell a movement from noise and never stored.
 - Browser window titles are stored through the same scan as any other title: addresses and `keyword=value` secrets are redacted, and the page name is kept. Private and incognito browser windows are skipped where Hyprland exposes a recognizable private-mode marker. The detector is best-effort and desktop-only, so a missed private window writes the page name into the store; that is one residual, accepted rather than hidden. Media carries a second one: MPRIS has no private-window signal, so a media row from a browser names what was playing regardless of which window it played in, and the blacklists are how a user closes it.
 - Application, title and domain blacklists are configurable, and a blacklisted class matches by substring so a short entry covers the reverse-DNS class a compositor reports.
 - Stored activity has a documented retention window, applied by `daytrace prune` and by nothing else. A prune makes the deleted activity unreadable rather than merely unlisted, which takes rebuilding the file and checkpointing the log, both measured rather than assumed.
