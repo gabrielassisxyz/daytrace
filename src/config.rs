@@ -120,9 +120,9 @@ impl Blacklist {
                 .any(|blocked| text.contains(blocked))
         };
 
-        if title.is_some_and(&title_matches)
+        if title.is_some_and(title_matches)
             || artists.iter().any(|artist| title_matches(artist))
-            || album.is_some_and(&title_matches)
+            || album.is_some_and(title_matches)
         {
             return true;
         }
