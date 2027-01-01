@@ -801,7 +801,16 @@ impl Store {
                 "CREATE UNIQUE INDEX IF NOT EXISTS idx_activity_segments_open_lane
                  ON activity_segments(lane) WHERE ended_at IS NULL;",
             )
-            .map_err(|error| format!("failed to create the open-lane index: {error}"))
+            .map_err(|error| format!("failed to create the open-lane index: {error}"))?;
+        // Every desktop poll asks where its lane's accounted time ends. Without an index over
+        // that same expression the answer costs a read of every stored segment, once a second,
+        // and grows with the history.
+        self.conn
+            .execute_batch(
+                "CREATE INDEX IF NOT EXISTS idx_activity_segments_last_accounted
+                 ON activity_segments(lane, COALESCE(ended_at, started_at));",
+            )
+            .map_err(|error| format!("failed to create the last-accounted index: {error}"))
     }
 
     /// A database written before segment progress was tracked has no `last_seen_at`. Adding it
@@ -1082,6 +1091,12 @@ fn load_open_segment(conn: &Connection, lane: &Lane) -> Result<Option<OpenSegmen
     .map_err(|error| format!("failed to load the open segment in the lane: {error}"))
 }
 
+/// SQLite answers this from one entry of `idx_activity_segments_last_accounted` only while
+/// the `COALESCE` here is the one the index was created with. With any other it still uses
+/// the index to find the lane, and then reads every row in it.
+const LAST_ACCOUNTED_INSTANT_SQL: &str =
+    "SELECT MAX(COALESCE(ended_at, started_at)) FROM activity_segments WHERE lane = ?1";
+
 /// The latest instant `lane` already accounts for, or `None` if that lane holds nothing.
 ///
 /// `COALESCE(ended_at, started_at)` deliberately reads the open segment as its start rather
@@ -1091,7 +1106,7 @@ fn load_open_segment(conn: &Connection, lane: &Lane) -> Result<Option<OpenSegmen
 /// each lane's own displaceable start is a fact about that lane alone.
 fn last_accounted_instant(conn: &Connection, lane: &Lane) -> Result<Option<i64>, String> {
     conn.query_row(
-        "SELECT MAX(COALESCE(ended_at, started_at)) FROM activity_segments WHERE lane = ?1",
+        LAST_ACCOUNTED_INSTANT_SQL,
         params![lane.column_value()],
         |row| row.get::<_, Option<i64>>(0),
     )
@@ -3962,6 +3977,120 @@ mod tests {
             lane.1.contains("UNIQUE") && lane.1.contains("WHERE ended_at IS NULL"),
             "the lane index must stay a partial unique index: {}",
             lane.1
+        );
+    }
+
+    #[test]
+    fn the_last_accounted_instant_costs_the_same_however_long_the_history() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let store = Store::open(dir.path().join("daytrace.db"), None).expect("store");
+        let add_segments = |from: i64, to: i64| {
+            store
+                .conn
+                .execute(
+                    "WITH RECURSIVE n(i) AS (SELECT ?1 UNION ALL SELECT i + 1 FROM n WHERE i < ?2)
+                     INSERT INTO activity_segments (started_at, ended_at, kind, lane)
+                     SELECT i * 10, i * 10 + 10, 'idle', 'desktop' FROM n",
+                    params![from, to],
+                )
+                .expect("insert closed segments");
+        };
+        // The query plan reads the same whether SQLite takes one entry or walks the lane, so
+        // the work it did is counted instead.
+        let lookup = || -> (Option<i64>, i32) {
+            let mut stmt = store
+                .conn
+                .prepare(super::LAST_ACCOUNTED_INSTANT_SQL)
+                .expect("prepare the lookup");
+            let latest = stmt
+                .query_row(params![Lane::Desktop.column_value()], |row| row.get(0))
+                .expect("look up the last accounted instant");
+            (latest, stmt.get_status(rusqlite::StatementStatus::VmStep))
+        };
+
+        add_segments(1, 2);
+        let (_, steps_when_short) = lookup();
+        add_segments(3, 1_000);
+        let (latest, steps_when_long) = lookup();
+
+        assert_eq!(latest, Some(10_010));
+        assert_eq!(
+            steps_when_long, steps_when_short,
+            "the lookup runs on every poll and must not read the whole history"
+        );
+    }
+
+    #[test]
+    fn a_store_without_the_last_accounted_index_gains_it_and_keeps_its_rows() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let db = dir.path().join("daytrace.db");
+        let mut store = Store::open(&db, None).expect("store");
+        store
+            .record_powered_down_gap(1_000, 5_000)
+            .expect("record a closed segment");
+        insert_open_media_row(
+            &store.conn,
+            6_000,
+            Some(6_500),
+            "org.mpris.MediaPlayer2.test",
+        );
+        drop(store);
+        let rows = |conn: &Connection| -> i64 {
+            conn.query_row("SELECT COUNT(*) FROM activity_segments", [], |row| {
+                row.get(0)
+            })
+            .expect("count segments")
+        };
+        let older = Connection::open(&db).expect("connection");
+        older
+            .execute_batch("DROP INDEX idx_activity_segments_last_accounted;")
+            .expect("return the store to its schema before the index");
+        let before = rows(&older);
+        drop(older);
+
+        let store = Store::open(&db, None).expect("migrate");
+
+        let indexes: i64 = store
+            .conn
+            .query_row(
+                "SELECT COUNT(*) FROM sqlite_master
+                 WHERE type = 'index' AND name = 'idx_activity_segments_last_accounted'",
+                [],
+                |row| row.get(0),
+            )
+            .expect("count indexes");
+        assert_eq!(
+            indexes, 1,
+            "opening the store must create the missing index"
+        );
+        assert_eq!(before, 2, "the fixture must hold the two segments it wrote");
+        assert_eq!(rows(&store.conn), before, "no stored segment may be lost");
+    }
+
+    #[test]
+    fn a_store_whose_table_is_rebuilt_has_every_index_after_one_open() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let db = dir.path().join("daytrace.db");
+        seed_current_schema(&db);
+
+        // Once: a second open would put back an index the rebuild had dropped.
+        let store = Store::open(&db, None).expect("migrate");
+
+        let indexes: Vec<String> = store
+            .conn
+            .prepare("SELECT name FROM sqlite_master WHERE type = 'index' ORDER BY name")
+            .expect("prepare")
+            .query_map([], |row| row.get(0))
+            .expect("query")
+            .collect::<Result<_, _>>()
+            .expect("collect");
+        assert_eq!(
+            indexes,
+            [
+                "idx_activity_segments_last_accounted",
+                "idx_activity_segments_open_lane",
+                "idx_activity_segments_time",
+            ]
         );
     }
 
